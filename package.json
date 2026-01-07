@@ -1,0 +1,12 @@
+{
+  "name": "rgb-bugs",
+  "version": "1.0.0",
+  "description": "WebGPU agent simulator",
+  "scripts": {
+    "start": "npx --yes serve . -l 8000",
+    "dev": "npx --yes serve . -l 8000"
+  },
+  "keywords": ["webgpu", "simulation", "agents"],
+  "author": "",
+  "license": "MIT"
+}
