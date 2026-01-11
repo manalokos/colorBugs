@@ -3,6 +3,12 @@
 // Agent structure stored directly in GPU buffers as array<Agent>.
 // Access: agents[id.x].gene[3] or agents[id.x].body[0]
 
+// Organ layout (flat; no nested structs):
+// Each agent has up to 12 organs, compacted at the front.
+// Each organ record is ORGAN_STRIDE_FLOATS floats.
+const ORGANS_PER_AGENT : u32 = 12u;
+const ORGAN_STRIDE_FLOATS : u32 = 8u;
+
 // Body semantic offsets for body array
 const BODY_X  : u32 = 0u;
 const BODY_Y  : u32 = 1u;
@@ -13,10 +19,14 @@ const BODY_G  : u32 = 5u;  // Green color channel
 const BODY_B  : u32 = 6u;  // Blue color channel
 const BODY_RADIUS : u32 = 7u;  // Agent collision radius
 const BODY_COLLISION_COUNT : u32 = 8u;  // Number of collisions this frame (debug)
+const BODY_ORGAN_COUNT : u32 = 9u;  // Active organs count (built once during cs_init)
+const BODY_ANG : u32 = 10u;  // Orientation angle (radians)
+const BODY_OMEGA : u32 = 11u;  // Angular velocity (radians/s)
 
 struct Agent {
   gene: array<f32, 10>,
-  body: array<f32, 10>,
+  body: array<f32, 12>,
+  organs: array<f32, ORGANS_PER_AGENT * ORGAN_STRIDE_FLOATS>,
 };
 
 // === Helper functions ===
@@ -78,7 +88,7 @@ fn agent_get_color(agent: ptr<function, Agent>) -> vec3<f32> {
 
 // Calculate radius from gene
 fn agent_get_radius(agent: ptr<function, Agent>) -> f32 {
-  return 2.0 + (*agent).gene[3] * 4.0;  // 2.0 to 6.0 world units
+  return (2.0 + (*agent).gene[3] * 4.0) * AGENT_SCALE_WORLD;  // scaled world units
 }
 
 // === Agent Initialization ===
@@ -92,13 +102,11 @@ fn agent_initialize(agent: ptr<function, Agent>, rng: ptr<function, PCGState>) {
   // Initialize position and velocity
   let x = pcg_range(rng, 0.0, WORLD_SIZE);
   let y = pcg_range(rng, 0.0, WORLD_SIZE);
-  let ang = pcg_range(rng, 0.0, TAU);
-  let spd = pcg_range(rng, 20.0, 100.0);
 
   (*agent).body[BODY_X] = x;
   (*agent).body[BODY_Y] = y;
-  (*agent).body[BODY_VX] = cos(ang) * spd;
-  (*agent).body[BODY_VY] = sin(ang) * spd;
+  (*agent).body[BODY_VX] = 0.0;
+  (*agent).body[BODY_VY] = 0.0;
 
   // Extract RGB color from genes
   let color = agent_get_color(agent);
@@ -112,8 +120,15 @@ fn agent_initialize(agent: ptr<function, Agent>, rng: ptr<function, PCGState>) {
   // Initialize collision counter
   (*agent).body[BODY_COLLISION_COUNT] = 0.0;
 
+  // Organs count (filled during cs_init)
+  (*agent).body[BODY_ORGAN_COUNT] = 0.0;
+
+  // Orientation state
+  (*agent).body[BODY_ANG] = pcg_range(rng, 0.0, TAU);
+  (*agent).body[BODY_OMEGA] = 0.0;
+
   // Zero remaining body slots
-  for (var k: u32 = 9u; k < 10u; k = k + 1u) {
+  for (var k: u32 = 12u; k < 12u; k = k + 1u) {
     (*agent).body[k] = 0.0;
   }
 }

@@ -7,6 +7,18 @@ const DT : f32 = 1.0 / 60.0;
 const PI : f32 = 3.141592653589793;
 const TAU : f32 = 6.283185307179586;
 
+// Global scale factor for agent size vs world.
+// Set to 0.1 to make agents 10× smaller in world units.
+const AGENT_SCALE_WORLD : f32 = 0.1;
+
+// === Organ sizing (world units; independent of agent radius) ===
+// These are global knobs so organs don't shrink/grow with the agent.
+const ORGAN_MAX_LEN_WORLD : f32 = 18.0 * AGENT_SCALE_WORLD;
+const ORGAN_PROPELLER_MIN_LEN_WORLD : f32 = 10.0 * AGENT_SCALE_WORLD;
+const ORGAN_PROPELLER_TAIL_MULT : f32 = 2.0;
+// Extra padding so long tails are always inside the render quad.
+const ORGAN_RENDER_MAX_EXT_WORLD : f32 = ORGAN_MAX_LEN_WORLD * ORGAN_PROPELLER_TAIL_MULT + 4.0 * AGENT_SCALE_WORLD;
+
 // === RNG: PCG (Permuted Congruential Generator) ===
 // Robust, high-quality pseudo-random number generator for GPU.
 // Reference: https://www.pcg-random.org/

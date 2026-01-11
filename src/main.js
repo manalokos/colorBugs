@@ -1,8 +1,8 @@
 const WORLD_SIZE = 1024;
 
-// Agent struct: 20 floats = 80 bytes
-// struct Agent { gene: array<f32,10>, body: array<f32,10> }
-const AGENT_SIZE_BYTES = 80;
+// Agent struct: gene(10) + body(12) + organs(12*8) floats = 118 floats = 472 bytes
+// struct Agent { gene: array<f32,10>, body: array<f32,12>, organs: array<f32,96> }
+const AGENT_SIZE_BYTES = 472;
 
 function assertWebGPU() {
   if (!('gpu' in navigator)) {
@@ -135,7 +135,7 @@ async function init() {
   await checkCompilation(renderModule, 'render');
 
   // --- Agents buffer ---
-  const agentCount = 10000;
+  const agentCount = 1000;
 
   // Ping-pong buffers: both store array<Agent>.
   const agentsA = device.createBuffer({
@@ -194,6 +194,7 @@ async function init() {
   // renderParams[0] = zoom
   // renderParams[1] = centerX
   // renderParams[2] = centerY
+  // renderParams[3] = timeSeconds
   const renderParamsData = new Float32Array(4);
   const renderParamsBuffer = device.createBuffer({
     label: 'renderParams',
@@ -253,12 +254,12 @@ async function init() {
     entries: [
       {
         binding: 0,
-        visibility: GPUShaderStage.VERTEX,
+        visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
         buffer: { type: 'read-only-storage' },
       },
       {
         binding: 1,
-        visibility: GPUShaderStage.VERTEX,
+        visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
         buffer: { type: 'read-only-storage' },
       },
     ],
@@ -376,7 +377,27 @@ async function init() {
       device.createRenderPipeline({
         layout: renderPipelineLayout,
         vertex: { module: renderModule, entryPoint: 'vs_render' },
-        fragment: { module: renderModule, entryPoint: 'fs_render', targets: [{ format }] },
+        fragment: {
+          module: renderModule,
+          entryPoint: 'fs_render',
+          targets: [
+            {
+              format,
+              blend: {
+                color: {
+                  operation: 'add',
+                  srcFactor: 'src-alpha',
+                  dstFactor: 'one-minus-src-alpha',
+                },
+                alpha: {
+                  operation: 'add',
+                  srcFactor: 'one',
+                  dstFactor: 'one-minus-src-alpha',
+                },
+              },
+            },
+          ],
+        },
         primitive: { topology: 'triangle-list' },
       })
     );
@@ -402,58 +423,79 @@ async function init() {
   // Current ping-pong state: src is agentsB right after init.
   let ping = 0; // 0 => src=B,dst=A ; 1 => src=A,dst=B
 
-  let frameIndex = 0;
+  // Fixed-step simulation (frame-rate independent)
+  const FIXED_DT = 1.0 / 60.0;
+  const MAX_STEPS_PER_FRAME = 8;
+  let simTime = 0.0;
+  let accumulator = 0.0;
+
+  let simStepIndex = 0;
+  let renderFrameIndex = 0;
   let lastTime = performance.now();
+  let lastNow = performance.now();
   let physicsEpochCount = 0;
   let renderFrameCount = 0;
   let physicsEPS = 0;  // Epochs per second
   let renderFPS = 0;   // Frames per second
 
-  function frame() {
+  function frame(now) {
     try {
-      frameIndex++;
-      physicsEpochCount++;
+      // Accumulate real elapsed time
+      const dtReal = Math.min(0.25, (now - lastNow) / 1000.0);
+      lastNow = now;
+      accumulator += dtReal;
       
       // Calculate rates every 30 physics epochs
-      const now = performance.now();
-      if (frameIndex % 30 === 0) {
+      if (physicsEpochCount > 0 && (simStepIndex % 30 === 0)) {
         const delta = now - lastTime;
         physicsEPS = Math.round((physicsEpochCount * 1000) / delta);
         renderFPS = Math.round((renderFrameCount * 1000) / delta);
         physicsEpochCount = 0;
         renderFrameCount = 0;
         lastTime = now;
-        setHud(`WebGPU running | Physics: ${physicsEPS} EPS | Render: ${renderFPS} FPS\nframes: ${frameIndex}\nagents: ${agentCount}\ncollision checks/frame: ${agentCount * agentCount}\nseed: ${paramsData[0].toFixed(0)}`);
+        setHud(`WebGPU running | Physics: ${physicsEPS} EPS | Render: ${renderFPS} FPS\nsim steps: ${simStepIndex} | render frames: ${renderFrameIndex}\nagents: ${agentCount}\nseed: ${paramsData[0].toFixed(0)}`);
       }
       
-      // Update frame counter in params buffer (only every 10 frames to reduce overhead)
-      if (frameIndex % 10 === 0) {
-        paramsData[1] = frameIndex;
-        device.queue.writeBuffer(paramsBuffer, 4, new Float32Array([frameIndex]));
-      }
-
       const encoder = device.createCommandEncoder();
 
-      // Physics: update agent positions and interactions.
-      {
-        const pass = encoder.beginComputePass();
-        pass.setPipeline(physicsPipeline);
-        pass.setBindGroup(0, ping === 0 ? computeBindGroupBA : computeBindGroupAB);
+      // Step physics at fixed dt, possibly multiple times per render frame.
+      let stepsThisFrame = 0;
+      while (accumulator >= FIXED_DT && stepsThisFrame < MAX_STEPS_PER_FRAME) {
+        simStepIndex++;
+        physicsEpochCount++;
 
-        // Dispatch padded workgroups: workgroup_size = 256.
-        // The compute shader bounds-checks using arrayLength(&agents).
-        const workgroupSize = 256;
-        const workgroupCount = Math.ceil(agentCount / workgroupSize);
-        pass.dispatchWorkgroups(workgroupCount);
-        pass.end();
+        // Update frame counter in params buffer (optional)
+        if (simStepIndex % 10 === 0) {
+          paramsData[1] = simStepIndex;
+          device.queue.writeBuffer(paramsBuffer, 4, new Float32Array([simStepIndex]));
+        }
+
+        {
+          const pass = encoder.beginComputePass();
+          pass.setPipeline(physicsPipeline);
+          pass.setBindGroup(0, ping === 0 ? computeBindGroupBA : computeBindGroupAB);
+          const workgroupSize = 256;
+          const workgroupCount = Math.ceil(agentCount / workgroupSize);
+          pass.dispatchWorkgroups(workgroupCount);
+          pass.end();
+        }
+
+        // Swap ping-pong buffers after each physics step.
+        ping ^= 1;
+
+        accumulator -= FIXED_DT;
+        simTime += FIXED_DT;
+        stepsThisFrame++;
       }
 
-    // Render: draw one point per agent.
-    // Only render every N frames to test if rendering is the bottleneck
-    const renderEveryNFrames = 1;  // Set to 10 to render 1/10 frames, 1 for every frame
-    if (frameIndex % renderEveryNFrames === 0) {
-      renderFrameCount++;  // Count actual rendered frames
-      
+      // Render once per browser frame.
+      renderFrameIndex++;
+      renderFrameCount++;
+
+      // Update time for render effects (e.g., propeller wiggle) from sim time
+      renderParamsData[3] = simTime;
+      device.queue.writeBuffer(renderParamsBuffer, 12, new Float32Array([renderParamsData[3]]));
+
       const colorAttachment = {
         view: context.getCurrentTexture().createView(),
         clearValue: { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
@@ -469,15 +511,15 @@ async function init() {
       // 6 vertices per agent (two triangles)
       pass.draw(6, agentCount, 0, 0);
       pass.end();
-    }
 
-    device.queue.submit([encoder.finish()]);
+      device.queue.submit([encoder.finish()]);
 
-    // Swap ping-pong buffers.
-    ping ^= 1;
-    
-    // Run as fast as possible (no vsync limit)
-    setTimeout(frame, 0);
+      // If we fell behind, drop accumulated time to avoid spiral.
+      if (stepsThisFrame == MAX_STEPS_PER_FRAME) {
+        accumulator = 0.0;
+      }
+
+      requestAnimationFrame(frame);
     } catch (err) {
       // Fail loudly on-screen.
       setHud(`Frame crashed:\n${String(err?.stack || err)}`);
@@ -486,14 +528,14 @@ async function init() {
   }
 
   // Start the loop
-  frame();
+  requestAnimationFrame(frame);
   
   // Expose utility functions for debugging/testing
   window.webgpuDebug = {
     injectRandomValues,
     paramsData,
     camera,
-    frameIndex: () => frameIndex,
+    simStepIndex: () => simStepIndex,
   };
 }
 
